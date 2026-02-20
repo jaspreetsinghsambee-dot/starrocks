@@ -949,6 +949,7 @@ public class PlanFragmentBuilder {
             scanNode.setWithoutColocateRequirement(node.isWithoutColocateRequirement());
             scanNode.setGtid(node.getGtid());
             scanNode.setVectorSearchOptions(node.getVectorSearchOptions());
+            scanNode.setS2SearchOptions(node.getS2SearchOptions());
             scanNode.setSample(node.getSample());
             currentExecGroup.add(scanNode);
             // set tablet
