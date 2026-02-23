@@ -667,7 +667,10 @@ Status TabletSchema::get_indexes_for_column(int32_t col_unique_id,
                 res->emplace(index.index_type(), index);
             }
         } else if (index.col_unique_ids().size() > 1) {
-            // TODO: implement multi-column index
+            // Spatial indexes are multi-column (lng, lat) and handled separately
+            if (index.index_type() == IndexType::SPATIAL) {
+                continue;
+            }
             return Status::NotSupported("Multi-column index is not supported for now. ");
         }
     }
@@ -690,6 +693,26 @@ Status TabletSchema::get_indexes_for_column(int32_t col_unique_id, IndexType ind
 bool TabletSchema::has_index(int32_t col_unique_id, IndexType index_type) const {
     if (auto it = _index_map_col_unique_id.find(index_type); it != _index_map_col_unique_id.end()) {
         return it->second->count(col_unique_id) > 0;
+    }
+    return false;
+}
+
+bool TabletSchema::has_spatial_index() const {
+    for (const auto& index : _indexes) {
+        if (index.index_type() == IndexType::SPATIAL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TabletSchema::get_spatial_index_columns(int32_t* lng_col_uid, int32_t* lat_col_uid) const {
+    for (const auto& index : _indexes) {
+        if (index.index_type() == IndexType::SPATIAL && index.col_unique_ids().size() == 2) {
+            *lng_col_uid = index.col_unique_ids()[0];
+            *lat_col_uid = index.col_unique_ids()[1];
+            return true;
+        }
     }
     return false;
 }
