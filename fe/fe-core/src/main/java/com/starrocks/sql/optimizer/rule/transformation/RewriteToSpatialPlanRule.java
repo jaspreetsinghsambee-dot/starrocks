@@ -232,6 +232,9 @@ public class RewriteToSpatialPlanRule extends TransformationRule {
             return Collections.emptyList();
         }
 
+        // IMPORTANT: The SPATIAL index DDL must declare columns in (lng, lat) order, e.g.:
+        //   INDEX idx_s2 (lng, lat) USING SPATIAL (...)
+        // We assume getColumns()[0] is longitude and [1] is latitude.
         ColumnId lngColId = spatialIndex.getColumns().get(0);
         ColumnId latColId = spatialIndex.getColumns().get(1);
         Column lngCol = table.getColumn(lngColId);

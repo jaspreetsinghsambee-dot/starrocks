@@ -27,6 +27,7 @@ import com.starrocks.sql.ast.IndexDef;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
@@ -105,16 +106,37 @@ public class RewriteToVectorPlanRule extends TransformationRule {
                             info.vectorQuery, dim));
         }
 
+        // Partition predicates into vector-range conjuncts and residual conjuncts.
+        // Residual predicates (e.g. spatial filters like ST_DISTANCE_SPHERE) are kept on the scan
+        // operator so that subsequent rules (e.g. RewriteToSpatialPlanRule) can still process them.
         ScalarOperator predicate = scanOp.getPredicate();
         if (predicate != null) {
-            Optional<Double> value = extractVectorRange(predicate, info);
-            // If some predicates cannot be parsed to vector range, vector index cannot be used.
-            if (value.isEmpty()) {
-                return List.of();
+            List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
+            List<ScalarOperator> residualConjuncts = new ArrayList<>();
+            Optional<Double> mergedRange = Optional.empty();
+
+            for (ScalarOperator conj : conjuncts) {
+                Optional<Double> range = parseVectorRangeFromBinaryPredicate(conj, info);
+                if (range.isPresent()) {
+                    // Merge vector ranges: take the tighter bound
+                    if (mergedRange.isEmpty()) {
+                        mergedRange = range;
+                    } else if (info.isAscending) {
+                        mergedRange = Optional.of(Math.min(mergedRange.get(), range.get()));
+                    } else {
+                        mergedRange = Optional.of(Math.max(mergedRange.get(), range.get()));
+                    }
+                } else {
+                    residualConjuncts.add(conj);
+                }
             }
-            // All the predicates are parsed to vector range, so remove predicates from scan operator.
-            predicate = null;
-            opts.setPredicateRange(value.get());
+
+            if (mergedRange.isPresent()) {
+                opts.setPredicateRange(mergedRange.get());
+            }
+
+            // Keep residual predicates on the scan operator for other rules to consume
+            predicate = residualConjuncts.isEmpty() ? null : Utils.compoundAnd(residualConjuncts);
         }
 
         opts.setEnableUseANN(true);

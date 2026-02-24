@@ -279,6 +279,11 @@ Status SegmentWriter::init(const std::vector<uint32_t>& column_indexes, bool has
     // Initialize spatial index writer if a SPATIAL index exists in the schema.
     // Unlike single-column indexes (GIN, VECTOR), the spatial index references two columns
     // (lng, lat), so it is managed at the segment level rather than the column writer level.
+    //
+    // IMPORTANT: The SPATIAL index DDL must declare columns in (lng, lat) order, e.g.:
+    //   INDEX idx_s2 (lng, lat) USING SPATIAL (...)
+    // The code below assumes col_unique_ids()[0] is longitude and [1] is latitude.
+    // This matches the universal geospatial convention (GeoJSON, S2, PostGIS).
     if (_tablet_schema->indexes() != nullptr) {
         for (const auto& index : *_tablet_schema->indexes()) {
             if (index.index_type() == IndexType::SPATIAL && index.col_unique_ids().size() == 2) {
