@@ -1724,6 +1724,11 @@ CONF_mInt32(config_tenann_default_build_threshold, "0");
 CONF_mBool(brpc_socket_keepalive, "false");
 CONF_mBool(apply_del_vec_after_all_index_filter, "true");
 
+// When true, spatial index runs before vector index so that geographic filtering
+// narrows _scan_range before vector top-K search.  When false, vector runs first
+// (original ordering).  Mutable at runtime via the BE HTTP config API for A/B benchmarking.
+CONF_mBool(spatial_index_before_vector, "true");
+
 // connector sink memory watermark
 CONF_mDouble(connector_sink_mem_high_watermark_ratio, "0.3");
 CONF_mDouble(connector_sink_mem_low_watermark_ratio, "0.1");

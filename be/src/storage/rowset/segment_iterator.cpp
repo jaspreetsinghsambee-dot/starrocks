@@ -921,8 +921,19 @@ Status SegmentIterator::_init() {
     if (apply_del_vec_after_all_index_filter) {
         RETURN_IF_ERROR(_apply_del_vector());
     }
-    RETURN_IF_ERROR(_get_row_ranges_by_vector_index());
-    RETURN_IF_ERROR(_get_row_ranges_by_spatial_index());
+    if (config::spatial_index_before_vector) {
+        // Spatial-first: narrows _scan_range to geographic region, then vector
+        // searches within that region via DelIdFilter. Better top-K results when
+        // spatial selectivity is high (typical for hybrid geo+vector queries).
+        RETURN_IF_ERROR(_get_row_ranges_by_spatial_index());
+        RETURN_IF_ERROR(_get_row_ranges_by_vector_index());
+    } else {
+        // Vector-first: original ordering. Vector returns top-K globally, then
+        // spatial post-filters. May return fewer than K rows if most top-K fall
+        // outside the spatial region.
+        RETURN_IF_ERROR(_get_row_ranges_by_vector_index());
+        RETURN_IF_ERROR(_get_row_ranges_by_spatial_index());
+    }
 
     // Enable late materialization when spatial index filtering is highly selective.
     // This avoids reading large non-predicate columns (e.g., WKT strings) until after
@@ -1086,15 +1097,21 @@ Status SegmentIterator::_get_row_ranges_by_vector_index() {
 
 Status SegmentIterator::_init_spatial_reader() {
     if (!_spatial_index_ctx || !_spatial_index_ctx->use_spatial_index) {
+        LOG(INFO) << "Spatial reader init skipped: ctx=" << (_spatial_index_ctx ? "yes" : "null")
+                  << " use_spatial=" << (_spatial_index_ctx ? _spatial_index_ctx->use_spatial_index : false);
         return Status::OK();
     }
 
+    bool found_spatial_index = false;
     // Find SPATIAL indexes in the tablet schema
     for (const auto& index : *_segment->tablet_schema().indexes()) {
+        LOG(INFO) << "Checking index: type=" << static_cast<int>(index.index_type())
+                  << " id=" << index.index_id();
         if (index.index_type() != IndexType::SPATIAL) {
             continue;
         }
 
+        found_spatial_index = true;
         // Read cell level from index properties
         auto it = index.common_properties().find("s2_cell_level");
         if (it != index.common_properties().end()) {
@@ -1104,16 +1121,26 @@ Status SegmentIterator::_init_spatial_reader() {
         std::string index_path = IndexDescriptor::spatial_index_file_path(
                 _opts.rowset_path, _opts.rowsetid.to_string(), segment_id(), index.index_id());
 
+        LOG(INFO) << "Loading spatial index from: " << index_path
+                  << " cell_level=" << _spatial_index_ctx->cell_level;
+
         auto reader = std::make_shared<SpatialIndexReader>();
         Status st = reader->load(index_path);
         if (!st.ok()) {
-            LOG(WARNING) << "Failed to load spatial index: " << st.to_string();
+            LOG(WARNING) << "Failed to load spatial index: " << st.to_string()
+                         << " path=" << index_path;
             _spatial_index_ctx->use_spatial_index = false;
             return Status::OK();
         }
 
+        LOG(INFO) << "Spatial index loaded: cells=" << reader->cell_count()
+                  << " level=" << reader->cell_level();
         _spatial_index_ctx->reader = std::move(reader);
         break; // Only one spatial index per table
+    }
+
+    if (!found_spatial_index) {
+        LOG(WARNING) << "No SPATIAL index found in tablet schema";
     }
 
     return Status::OK();
@@ -1121,9 +1148,17 @@ Status SegmentIterator::_init_spatial_reader() {
 
 Status SegmentIterator::_get_row_ranges_by_spatial_index() {
     if (!_spatial_index_ctx || !_spatial_index_ctx->use_spatial_index || !_spatial_index_ctx->reader) {
+        LOG(INFO) << "Spatial filter skipped: ctx=" << (_spatial_index_ctx ? "yes" : "null")
+                  << " use=" << (_spatial_index_ctx ? _spatial_index_ctx->use_spatial_index : false)
+                  << " reader=" << (_spatial_index_ctx && _spatial_index_ctx->reader ? "yes" : "null");
         return Status::OK();
     }
     RETURN_IF(_scan_range.empty(), Status::OK());
+
+    LOG(INFO) << "Spatial filter running: predicate_type=" << _spatial_index_ctx->predicate_type
+              << " center=(" << _spatial_index_ctx->center_lng << "," << _spatial_index_ctx->center_lat << ")"
+              << " radius=" << _spatial_index_ctx->radius_meters
+              << " scan_range_before=" << _scan_range.span_size();
 
     std::vector<uint64_t> covering;
     int cell_level = _spatial_index_ctx->cell_level;
@@ -1147,16 +1182,22 @@ Status SegmentIterator::_get_row_ranges_by_spatial_index() {
                                                                  _spatial_index_ctx->radius_meters, max_cells,
                                                                  cell_level);
     } else {
+        LOG(INFO) << "Spatial filter: no matching predicate type, skipping";
         // Unsupported predicate type or missing parameters — skip spatial filtering
         return Status::OK();
     }
 
+    LOG(INFO) << "Spatial covering: " << covering.size() << " cells at level " << cell_level;
+
     if (covering.empty()) {
+        LOG(INFO) << "Spatial filter: covering is empty, skipping";
         return Status::OK();
     }
 
     // Search the spatial index for candidate row IDs
     roaring::Roaring candidate_bitmap = _spatial_index_ctx->reader->search_with_expansion(covering);
+
+    LOG(INFO) << "Spatial search result: " << candidate_bitmap.cardinality() << " candidate rows";
 
     if (candidate_bitmap.isEmpty()) {
         _scan_range.clear();
@@ -1174,6 +1215,9 @@ Status SegmentIterator::_get_row_ranges_by_spatial_index() {
     size_t prev_size = _scan_range.span_size();
     _scan_range = _scan_range.intersection(candidate_range);
     _opts.stats->rows_spatial_index_filtered += (prev_size - _scan_range.span_size());
+
+    LOG(INFO) << "Spatial filter result: " << prev_size << " -> " << _scan_range.span_size()
+              << " (filtered " << (prev_size - _scan_range.span_size()) << " rows)";
 
     return Status::OK();
 }
