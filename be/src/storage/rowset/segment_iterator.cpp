@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 
@@ -43,6 +44,7 @@
 #include "storage/index/vector/tenann/tenann_index_utils.h"
 #include "storage/index/vector/vector_index_reader.h"
 #include "storage/index/vector/vector_index_reader_factory.h"
+#include "storage/index/spatial/spatial_index_cache.h"
 #include "storage/index/spatial/spatial_index_reader.h"
 #include "storage/index/spatial/spatial_index_utils.h"
 #include "storage/index/spatial/spatial_search_option.h"
@@ -1097,16 +1099,14 @@ Status SegmentIterator::_get_row_ranges_by_vector_index() {
 
 Status SegmentIterator::_init_spatial_reader() {
     if (!_spatial_index_ctx || !_spatial_index_ctx->use_spatial_index) {
-        LOG(INFO) << "Spatial reader init skipped: ctx=" << (_spatial_index_ctx ? "yes" : "null")
-                  << " use_spatial=" << (_spatial_index_ctx ? _spatial_index_ctx->use_spatial_index : false);
         return Status::OK();
     }
 
     bool found_spatial_index = false;
     // Find SPATIAL indexes in the tablet schema
     for (const auto& index : *_segment->tablet_schema().indexes()) {
-        LOG(INFO) << "Checking index: type=" << static_cast<int>(index.index_type())
-                  << " id=" << index.index_id();
+        VLOG(2) << "Checking index: type=" << static_cast<int>(index.index_type())
+                << " id=" << index.index_id();
         if (index.index_type() != IndexType::SPATIAL) {
             continue;
         }
@@ -1121,20 +1121,20 @@ Status SegmentIterator::_init_spatial_reader() {
         std::string index_path = IndexDescriptor::spatial_index_file_path(
                 _opts.rowset_path, _opts.rowsetid.to_string(), segment_id(), index.index_id());
 
-        LOG(INFO) << "Loading spatial index from: " << index_path
-                  << " cell_level=" << _spatial_index_ctx->cell_level;
+        VLOG(2) << "Loading spatial index from: " << index_path
+                << " cell_level=" << _spatial_index_ctx->cell_level;
 
-        auto reader = std::make_shared<SpatialIndexReader>();
-        Status st = reader->load(index_path);
-        if (!st.ok()) {
-            LOG(WARNING) << "Failed to load spatial index: " << st.to_string()
+        auto reader_or = SpatialIndexCache::instance()->get_or_load(index_path);
+        if (!reader_or.ok()) {
+            LOG(WARNING) << "Failed to load spatial index: " << reader_or.status().to_string()
                          << " path=" << index_path;
             _spatial_index_ctx->use_spatial_index = false;
             return Status::OK();
         }
 
-        LOG(INFO) << "Spatial index loaded: cells=" << reader->cell_count()
-                  << " level=" << reader->cell_level();
+        auto reader = std::move(reader_or).value();
+        VLOG(2) << "Spatial index loaded: cells=" << reader->cell_count()
+                << " level=" << reader->cell_level();
         _spatial_index_ctx->reader = std::move(reader);
         break; // Only one spatial index per table
     }
@@ -1148,67 +1148,71 @@ Status SegmentIterator::_init_spatial_reader() {
 
 Status SegmentIterator::_get_row_ranges_by_spatial_index() {
     if (!_spatial_index_ctx || !_spatial_index_ctx->use_spatial_index || !_spatial_index_ctx->reader) {
-        LOG(INFO) << "Spatial filter skipped: ctx=" << (_spatial_index_ctx ? "yes" : "null")
-                  << " use=" << (_spatial_index_ctx ? _spatial_index_ctx->use_spatial_index : false)
-                  << " reader=" << (_spatial_index_ctx && _spatial_index_ctx->reader ? "yes" : "null");
         return Status::OK();
     }
     RETURN_IF(_scan_range.empty(), Status::OK());
 
-    LOG(INFO) << "Spatial filter running: predicate_type=" << _spatial_index_ctx->predicate_type
-              << " center=(" << _spatial_index_ctx->center_lng << "," << _spatial_index_ctx->center_lat << ")"
-              << " radius=" << _spatial_index_ctx->radius_meters
-              << " scan_range_before=" << _scan_range.span_size();
+    VLOG(2) << "Spatial filter running: predicate_type=" << _spatial_index_ctx->predicate_type
+            << " center=(" << _spatial_index_ctx->center_lng << "," << _spatial_index_ctx->center_lat << ")"
+            << " radius=" << _spatial_index_ctx->radius_meters
+            << " scan_range_before=" << _scan_range.span_size();
 
-    std::vector<uint64_t> covering;
     int cell_level = _spatial_index_ctx->cell_level;
 
-    // Runtime spatial filter for joins: combine coverings from multiple WKT regions
-    if (_spatial_index_ctx->is_runtime_spatial_filter && !_spatial_index_ctx->runtime_wkt_regions.empty()) {
-        int max_cells = 8;
-        for (const auto& wkt : _spatial_index_ctx->runtime_wkt_regions) {
-            auto region_covering = SpatialIndexUtils::compute_covering_from_wkt(wkt, max_cells, cell_level);
-            covering.insert(covering.end(), region_covering.begin(), region_covering.end());
+    // Compute covering once and cache it in the shared SpatialSearchOption.
+    // All segment iterators for the same query share the same option via shared_ptr.
+    auto& search_opt = _opts.spatial_search_option;
+    std::call_once(search_opt->covering_once, [&]() {
+        auto& ctx = *_spatial_index_ctx;
+        if (ctx.is_runtime_spatial_filter && !ctx.runtime_wkt_regions.empty()) {
+            int max_cells = 8;
+            for (const auto& wkt : ctx.runtime_wkt_regions) {
+                auto region_covering = SpatialIndexUtils::compute_covering_from_wkt(wkt, max_cells, cell_level);
+                search_opt->cached_covering.insert(search_opt->cached_covering.end(), region_covering.begin(),
+                                                   region_covering.end());
+            }
+        } else if (ctx.predicate_type == "contains" && !ctx.query_wkt.empty()) {
+            int max_cells = 8;
+            search_opt->cached_covering =
+                    SpatialIndexUtils::compute_covering_from_wkt(ctx.query_wkt, max_cells, cell_level);
+        } else if (ctx.predicate_type == "distance" && ctx.radius_meters > 0) {
+            int max_cells = 8;
+            search_opt->cached_covering = SpatialIndexUtils::compute_covering_from_cap(
+                    ctx.center_lng, ctx.center_lat, ctx.radius_meters, max_cells, cell_level);
         }
-    } else if (_spatial_index_ctx->predicate_type == "contains" && !_spatial_index_ctx->query_wkt.empty()) {
-        // Polygon containment query — compute covering from WKT
-        int max_cells = 8; // default
-        covering = SpatialIndexUtils::compute_covering_from_wkt(_spatial_index_ctx->query_wkt, max_cells, cell_level);
-    } else if (_spatial_index_ctx->predicate_type == "distance" && _spatial_index_ctx->radius_meters > 0) {
-        // Distance radius query — compute covering from cap
-        int max_cells = 8;
-        covering = SpatialIndexUtils::compute_covering_from_cap(_spatial_index_ctx->center_lng,
-                                                                 _spatial_index_ctx->center_lat,
-                                                                 _spatial_index_ctx->radius_meters, max_cells,
-                                                                 cell_level);
-    } else {
-        LOG(INFO) << "Spatial filter: no matching predicate type, skipping";
-        // Unsupported predicate type or missing parameters — skip spatial filtering
-        return Status::OK();
-    }
+    });
 
-    LOG(INFO) << "Spatial covering: " << covering.size() << " cells at level " << cell_level;
+    const auto& covering = search_opt->cached_covering;
+
+    VLOG(2) << "Spatial covering: " << covering.size() << " cells at level " << cell_level;
 
     if (covering.empty()) {
-        LOG(INFO) << "Spatial filter: covering is empty, skipping";
+        VLOG(2) << "Spatial filter: covering is empty, skipping";
         return Status::OK();
     }
 
     // Search the spatial index for candidate row IDs
     roaring::Roaring candidate_bitmap = _spatial_index_ctx->reader->search_with_expansion(covering);
 
-    LOG(INFO) << "Spatial search result: " << candidate_bitmap.cardinality() << " candidate rows";
+    VLOG(2) << "Spatial search result: " << candidate_bitmap.cardinality() << " candidate rows";
 
     if (candidate_bitmap.isEmpty()) {
         _scan_range.clear();
         return Status::OK();
     }
 
-    // Convert roaring bitmap to SparseRange
+    // Convert roaring bitmap to SparseRange, coalescing consecutive row IDs
     SparseRange<> candidate_range;
-    for (auto it = candidate_bitmap.begin(); it != candidate_bitmap.end(); ++it) {
-        rowid_t row_id = *it;
-        candidate_range.add(Range<>(row_id, row_id + 1));
+    auto it = candidate_bitmap.begin();
+    while (it != candidate_bitmap.end()) {
+        rowid_t start = *it;
+        rowid_t end = start + 1;
+        ++it;
+        while (it != candidate_bitmap.end() && *it == end) {
+            ++end;
+            ++it;
+        }
+        candidate_range.add(Range<>(start, end));
     }
 
     // Intersect with current scan range
@@ -1216,8 +1220,8 @@ Status SegmentIterator::_get_row_ranges_by_spatial_index() {
     _scan_range = _scan_range.intersection(candidate_range);
     _opts.stats->rows_spatial_index_filtered += (prev_size - _scan_range.span_size());
 
-    LOG(INFO) << "Spatial filter result: " << prev_size << " -> " << _scan_range.span_size()
-              << " (filtered " << (prev_size - _scan_range.span_size()) << " rows)";
+    VLOG(2) << "Spatial filter result: " << prev_size << " -> " << _scan_range.span_size()
+            << " (filtered " << (prev_size - _scan_range.span_size()) << " rows)";
 
     return Status::OK();
 }

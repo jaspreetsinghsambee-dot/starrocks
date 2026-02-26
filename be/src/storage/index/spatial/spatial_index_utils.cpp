@@ -56,7 +56,7 @@ std::vector<uint64_t> SpatialIndexUtils::compute_covering_from_wkt(const std::st
 
     S2RegionCoverer coverer;
     coverer.mutable_options()->set_max_cells(max_cells);
-    coverer.mutable_options()->set_fixed_level(cell_level);
+    coverer.mutable_options()->set_max_level(cell_level);
 
     std::vector<S2CellId> covering;
     coverer.GetCovering(*s2_polygon, &covering);
@@ -77,7 +77,7 @@ std::vector<uint64_t> SpatialIndexUtils::compute_covering_from_cap(double center
 
     S2RegionCoverer coverer;
     coverer.mutable_options()->set_max_cells(max_cells);
-    coverer.mutable_options()->set_fixed_level(cell_level);
+    coverer.mutable_options()->set_max_level(cell_level);
 
     std::vector<S2CellId> covering;
     coverer.GetCovering(cap, &covering);

@@ -45,13 +45,21 @@ public:
     roaring::Roaring search_with_expansion(const std::vector<uint64_t>& covering_cell_ids) const;
 
     int cell_level() const { return _cell_level; }
-    uint32_t cell_count() const { return static_cast<uint32_t>(_cell_bitmaps.size()); }
+    uint32_t cell_count() const { return static_cast<uint32_t>(_cell_index.size()); }
     bool loaded() const { return _loaded; }
 
 private:
+    struct CellEntry {
+        uint32_t offset;      // byte offset into _raw_data
+        uint32_t bitmap_size; // size of serialized bitmap
+    };
+
+    roaring::Roaring _deserialize_bitmap(const CellEntry& entry) const;
+
     bool _loaded = false;
     int _cell_level = 0;
-    std::map<uint64_t, roaring::Roaring> _cell_bitmaps;
+    std::string _raw_data;
+    std::map<uint64_t, CellEntry> _cell_index;
 };
 
 } // namespace starrocks

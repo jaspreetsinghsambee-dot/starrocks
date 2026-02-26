@@ -292,6 +292,7 @@ set(STORAGE_FILES
     index/vector/tenann/tenann_index_utils.cpp
     index/spatial/spatial_index_writer.cpp
     index/spatial/spatial_index_reader.cpp
+    index/spatial/spatial_index_cache.cpp
     index/spatial/spatial_index_utils.cpp
     lake/table_schema_service.cpp
     index/inverted/builtin/builtin_plugin.cpp

@@ -60,10 +60,10 @@ Status SpatialIndexReader::load(const std::string& file_path) {
         return Status::Corruption("Spatial index file too small");
     }
 
-    std::string buf(file_size, '\0');
-    RETURN_IF_ERROR(rfile->read_at_fully(0, buf.data(), file_size));
+    _raw_data.resize(file_size);
+    RETURN_IF_ERROR(rfile->read_at_fully(0, _raw_data.data(), file_size));
 
-    const uint8_t* data = reinterpret_cast<const uint8_t*>(buf.data());
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(_raw_data.data());
     size_t offset = 0;
 
     // Read header
@@ -85,7 +85,7 @@ Status SpatialIndexReader::load(const std::string& file_path) {
     uint32_t cell_count = decode_fixed32_le(data + offset);
     offset += 4;
 
-    // Read cell entries
+    // Build cell index (offsets only — bitmaps deserialized lazily on search)
     for (uint32_t i = 0; i < cell_count; i++) {
         if (offset + 12 > file_size) {
             return Status::Corruption("Spatial index file truncated");
@@ -101,22 +101,24 @@ Status SpatialIndexReader::load(const std::string& file_path) {
             return Status::Corruption("Spatial index bitmap data truncated");
         }
 
-        roaring::Roaring bitmap = roaring::Roaring::readSafe(reinterpret_cast<const char*>(data + offset), bitmap_size);
+        _cell_index[cell_id] = CellEntry{static_cast<uint32_t>(offset), bitmap_size};
         offset += bitmap_size;
-
-        _cell_bitmaps[cell_id] = std::move(bitmap);
     }
 
     _loaded = true;
     return Status::OK();
 }
 
+roaring::Roaring SpatialIndexReader::_deserialize_bitmap(const CellEntry& entry) const {
+    return roaring::Roaring::readSafe(_raw_data.data() + entry.offset, entry.bitmap_size);
+}
+
 roaring::Roaring SpatialIndexReader::search(const std::vector<uint64_t>& covering_cell_ids) const {
     roaring::Roaring result;
     for (const auto& cell_id : covering_cell_ids) {
-        auto it = _cell_bitmaps.find(cell_id);
-        if (it != _cell_bitmaps.end()) {
-            result |= it->second;
+        auto it = _cell_index.find(cell_id);
+        if (it != _cell_index.end()) {
+            result |= _deserialize_bitmap(it->second);
         }
     }
     return result;
@@ -127,28 +129,32 @@ roaring::Roaring SpatialIndexReader::search_with_expansion(const std::vector<uin
 
     for (const auto& query_cell_id : covering_cell_ids) {
         // Direct match at the index level
-        auto it = _cell_bitmaps.find(query_cell_id);
-        if (it != _cell_bitmaps.end()) {
-            result |= it->second;
+        auto it = _cell_index.find(query_cell_id);
+        if (it != _cell_index.end()) {
+            result |= _deserialize_bitmap(it->second);
         }
 
         int query_level = s2cell_level(query_cell_id);
 
-        // If query cell is at a coarser level than index, check children
+        // If query cell is at a coarser level than index, find children via range lookup.
+        // S2 child cells form a contiguous numeric range [cell - (lsb-1), cell + (lsb-1)].
         if (query_level < _cell_level) {
-            for (const auto& [indexed_cell_id, bitmap] : _cell_bitmaps) {
-                if (s2cell_contains(query_cell_id, indexed_cell_id)) {
-                    result |= bitmap;
-                }
+            uint64_t q_lsb = s2cell_lsb(query_cell_id);
+            uint64_t range_min = query_cell_id - (q_lsb - 1);
+            uint64_t range_max = query_cell_id + (q_lsb - 1);
+            auto it_begin = _cell_index.lower_bound(range_min);
+            auto it_end = _cell_index.upper_bound(range_max);
+            for (auto it = it_begin; it != it_end; ++it) {
+                result |= _deserialize_bitmap(it->second);
             }
         }
 
         // If query cell is at a finer level than index, check parent
         if (query_level > _cell_level) {
             uint64_t parent_id = s2cell_parent(query_cell_id, _cell_level);
-            auto parent_it = _cell_bitmaps.find(parent_id);
-            if (parent_it != _cell_bitmaps.end()) {
-                result |= parent_it->second;
+            auto parent_it = _cell_index.find(parent_id);
+            if (parent_it != _cell_index.end()) {
+                result |= _deserialize_bitmap(parent_it->second);
             }
         }
     }

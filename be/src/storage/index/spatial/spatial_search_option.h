@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,10 @@ struct SpatialSearchOption {
     // Runtime spatial filter for joins: multiple WKT regions from build side
     bool is_runtime_spatial_filter = false;
     std::vector<std::string> runtime_wkt_regions;
+
+    // Cached covering cells — computed once and shared across segments
+    std::vector<uint64_t> cached_covering;
+    std::once_flag covering_once;
 };
 
 using SpatialSearchOptionPtr = std::shared_ptr<SpatialSearchOption>;
