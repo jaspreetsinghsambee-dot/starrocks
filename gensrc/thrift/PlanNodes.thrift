@@ -615,6 +615,9 @@ struct TSpatialSearchOptions {
   // Runtime spatial filter for joins: multiple WKT regions from build side
   8: optional bool is_runtime_spatial_filter;
   9: optional list<string> runtime_wkt_regions;
+  // Cost-based hybrid strategy: 0=AUTO, 1=VECTOR_FIRST, 2=SPATIAL_FIRST_ANN, 3=SPATIAL_FIRST_BRUTE_FORCE
+  10: optional i32 hybrid_strategy;
+  11: optional double estimated_selectivity;
 }
 
 enum SampleMethod {

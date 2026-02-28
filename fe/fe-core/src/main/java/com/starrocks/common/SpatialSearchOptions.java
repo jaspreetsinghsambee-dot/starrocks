@@ -18,6 +18,27 @@ import com.starrocks.thrift.TSpatialSearchOptions;
 
 public class SpatialSearchOptions {
 
+    /**
+     * Execution strategy for hybrid spatial+vector queries.
+     * Selected by the FE cost optimizer based on estimated spatial selectivity.
+     */
+    public enum HybridStrategy {
+        AUTO(0),                      // Legacy: use BE config flag
+        VECTOR_FIRST(1),              // Spatial selectivity > threshold: vector index first
+        SPATIAL_FIRST_ANN(2),         // Spatial selectivity < threshold: spatial first, then ANN
+        SPATIAL_FIRST_BRUTE_FORCE(3); // Spatial returns very few rows: skip vector index
+
+        private final int value;
+
+        HybridStrategy(int value) {
+            this.value = value;
+        }
+
+        public int getValue() {
+            return value;
+        }
+    }
+
     private boolean enableSpatialIndex = false;
     private String queryWkt = "";
     private double centerLng = 0.0;
@@ -28,6 +49,9 @@ public class SpatialSearchOptions {
     // Runtime spatial filter for joins
     private boolean runtimeSpatialFilter = false;
     private java.util.List<String> runtimeWktRegions = new java.util.ArrayList<>();
+    // Cost-based strategy selection (Phase 3)
+    private HybridStrategy hybridStrategy = HybridStrategy.AUTO;
+    private double estimatedSelectivity = 1.0;
 
     public boolean isEnableSpatialIndex() {
         return enableSpatialIndex;
@@ -101,6 +125,22 @@ public class SpatialSearchOptions {
         this.runtimeWktRegions = runtimeWktRegions;
     }
 
+    public HybridStrategy getHybridStrategy() {
+        return hybridStrategy;
+    }
+
+    public void setHybridStrategy(HybridStrategy hybridStrategy) {
+        this.hybridStrategy = hybridStrategy;
+    }
+
+    public double getEstimatedSelectivity() {
+        return estimatedSelectivity;
+    }
+
+    public void setEstimatedSelectivity(double estimatedSelectivity) {
+        this.estimatedSelectivity = estimatedSelectivity;
+    }
+
     public TSpatialSearchOptions toThrift() {
         TSpatialSearchOptions opts = new TSpatialSearchOptions();
         opts.setEnable_spatial_index(enableSpatialIndex);
@@ -114,6 +154,8 @@ public class SpatialSearchOptions {
         if (runtimeWktRegions != null && !runtimeWktRegions.isEmpty()) {
             opts.setRuntime_wkt_regions(runtimeWktRegions);
         }
+        opts.setHybrid_strategy(hybridStrategy.getValue());
+        opts.setEstimated_selectivity(estimatedSelectivity);
         return opts;
     }
 
@@ -139,6 +181,11 @@ public class SpatialSearchOptions {
             sb.append(", Regions: ").append(runtimeWktRegions.size());
         }
         sb.append("\n");
+        if (hybridStrategy != HybridStrategy.AUTO) {
+            sb.append(prefix).append("  Strategy: ").append(hybridStrategy.name());
+            sb.append(String.format(", Selectivity: %.4f", estimatedSelectivity));
+            sb.append("\n");
+        }
         return sb.toString();
     }
 }

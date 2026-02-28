@@ -33,6 +33,10 @@ struct SpatialSearchOption {
     bool is_runtime_spatial_filter = false;
     std::vector<std::string> runtime_wkt_regions;
 
+    // Cost-based hybrid strategy: 0=AUTO, 1=VECTOR_FIRST, 2=SPATIAL_FIRST_ANN, 3=SPATIAL_FIRST_BRUTE_FORCE
+    int hybrid_strategy = 0;
+    double estimated_selectivity = 1.0;
+
     // Cached covering cells — computed once and shared across segments
     std::vector<uint64_t> cached_covering;
     std::once_flag covering_once;

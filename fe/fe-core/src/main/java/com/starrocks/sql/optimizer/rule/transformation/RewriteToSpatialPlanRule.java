@@ -21,6 +21,7 @@ import com.starrocks.catalog.Index;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.Config;
 import com.starrocks.common.SpatialSearchOptions;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.IndexDef;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -35,6 +36,9 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.RuleType;
+import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -43,6 +47,8 @@ import java.util.Map;
 import java.util.regex.Matcher;
 
 public class RewriteToSpatialPlanRule extends TransformationRule {
+
+    private static final Logger LOG = LogManager.getLogger(RewriteToSpatialPlanRule.class);
 
     public RewriteToSpatialPlanRule() {
         super(RuleType.TF_REWRITE_TO_SPATIAL_PLAN,
@@ -79,6 +85,8 @@ public class RewriteToSpatialPlanRule extends TransformationRule {
         for (ScalarOperator conjunct : conjuncts) {
             SpatialSearchOptions options = tryExtractSpatialOptions(conjunct, table);
             if (options != null) {
+                // Compute selectivity estimate and select execution strategy
+                computeSelectivityAndStrategy(options, table);
                 scan.setSpatialSearchOptions(options);
 
                 // Inject bounding box predicates on lng/lat columns for zone map evaluation
@@ -345,5 +353,131 @@ public class RewriteToSpatialPlanRule extends TransformationRule {
         double maxLat = Math.min(centerLat + dLat, 90.0);
 
         return new double[] {minLng, maxLng, minLat, maxLat};
+    }
+
+    /**
+     * Compute estimated spatial selectivity and select the hybrid execution strategy.
+     * Selectivity is the ratio of query area to data extent area.
+     * When enable_spatial_cost_optimizer is false (default), strategy is AUTO (BE config fallback).
+     */
+    private void computeSelectivityAndStrategy(SpatialSearchOptions options, OlapTable table) {
+        if (!Config.enable_spatial_cost_optimizer) {
+            options.setHybridStrategy(SpatialSearchOptions.HybridStrategy.AUTO);
+            return;
+        }
+
+        double selectivity = estimateSpatialSelectivity(options, table);
+        options.setEstimatedSelectivity(selectivity);
+
+        boolean hasVectorIndex = table.getIndexes().stream()
+                .anyMatch(idx -> idx.getIndexType() == IndexDef.IndexType.VECTOR);
+
+        SpatialSearchOptions.HybridStrategy strategy;
+        if (!hasVectorIndex) {
+            strategy = SpatialSearchOptions.HybridStrategy.SPATIAL_FIRST_ANN;
+        } else if (selectivity > Config.spatial_vector_first_selectivity_threshold) {
+            strategy = SpatialSearchOptions.HybridStrategy.VECTOR_FIRST;
+        } else {
+            long tableRows = table.getRowCount();
+            long estimatedSpatialRows = (long) (tableRows * selectivity);
+            if (estimatedSpatialRows < Config.spatial_brute_force_row_threshold) {
+                strategy = SpatialSearchOptions.HybridStrategy.SPATIAL_FIRST_BRUTE_FORCE;
+            } else {
+                strategy = SpatialSearchOptions.HybridStrategy.SPATIAL_FIRST_ANN;
+            }
+        }
+
+        options.setHybridStrategy(strategy);
+        LOG.debug("Spatial strategy: {} selectivity={} tableRows={} table={}",
+                strategy, selectivity, table.getRowCount(), table.getName());
+    }
+
+    /**
+     * Estimate spatial selectivity using area-ratio: query_area / data_extent_area.
+     * Uses column statistics (min/max) for lng/lat columns when available.
+     */
+    private double estimateSpatialSelectivity(SpatialSearchOptions options, OlapTable table) {
+        // Find spatial index to get lng/lat columns
+        Index spatialIndex = table.getIndexes().stream()
+                .filter(idx -> idx.getIndexType() == IndexDef.IndexType.SPATIAL)
+                .findFirst().orElse(null);
+        if (spatialIndex == null || spatialIndex.getColumns().size() < 2) {
+            return 0.25; // default when index metadata unavailable
+        }
+
+        ColumnId lngColId = spatialIndex.getColumns().get(0);
+        ColumnId latColId = spatialIndex.getColumns().get(1);
+        Column lngCol = table.getColumn(lngColId);
+        Column latCol = table.getColumn(latColId);
+        if (lngCol == null || latCol == null) {
+            return 0.25;
+        }
+
+        // Try to get column statistics for data extent
+        double dataExtentSqMeters = getDataExtentSqMeters(table, lngCol, latCol);
+
+        // Compute query area in square meters
+        double queryAreaSqMeters = computeQueryAreaSqMeters(options);
+        if (queryAreaSqMeters <= 0 || dataExtentSqMeters <= 0) {
+            return 0.25;
+        }
+
+        return Math.max(0.001, Math.min(1.0, queryAreaSqMeters / dataExtentSqMeters));
+    }
+
+    /**
+     * Get the data extent area in square meters from column statistics.
+     * Returns 0 if statistics are unavailable.
+     */
+    private double getDataExtentSqMeters(OlapTable table, Column lngCol, Column latCol) {
+        try {
+            List<ColumnStatistic> stats = GlobalStateMgr.getCurrentState().getStatisticStorage()
+                    .getColumnStatistics(table, List.of(lngCol.getName(), latCol.getName()));
+            if (stats == null || stats.size() < 2) {
+                return 0;
+            }
+            ColumnStatistic lngStats = stats.get(0);
+            ColumnStatistic latStats = stats.get(1);
+            if (lngStats.isUnknown() || latStats.isUnknown()) {
+                return 0;
+            }
+            double minLng = lngStats.getMinValue();
+            double maxLng = lngStats.getMaxValue();
+            double minLat = latStats.getMinValue();
+            double maxLat = latStats.getMaxValue();
+            if (minLng >= maxLng || minLat >= maxLat) {
+                return 0;
+            }
+            // Convert degree extent to meters
+            // 1 degree latitude ~= 111,320 meters
+            double midLat = (minLat + maxLat) / 2.0;
+            double widthMeters = (maxLng - minLng) * 111320.0 * Math.cos(Math.toRadians(midLat));
+            double heightMeters = (maxLat - minLat) * 111320.0;
+            return widthMeters * heightMeters;
+        } catch (Exception e) {
+            LOG.debug("Failed to get column statistics for spatial selectivity: {}", e.getMessage());
+            return 0;
+        }
+    }
+
+    /**
+     * Compute the query region area in square meters.
+     */
+    private double computeQueryAreaSqMeters(SpatialSearchOptions options) {
+        if ("distance".equals(options.getPredicateType())) {
+            // Circle area: π * r²
+            return Math.PI * options.getRadiusMeters() * options.getRadiusMeters();
+        } else if ("contains".equals(options.getPredicateType())) {
+            // Use bounding box area of the polygon as approximation
+            double[] bbox = computeBboxFromWkt(options.getQueryWkt());
+            if (bbox == null) {
+                return 0;
+            }
+            double midLat = (bbox[2] + bbox[3]) / 2.0;
+            double widthMeters = (bbox[1] - bbox[0]) * 111320.0 * Math.cos(Math.toRadians(midLat));
+            double heightMeters = (bbox[3] - bbox[2]) * 111320.0;
+            return widthMeters * heightMeters;
+        }
+        return 0;
     }
 }

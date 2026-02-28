@@ -114,6 +114,12 @@ Status OlapChunkSource::prepare(RuntimeState* state) {
         if (spatial_opts.__isset.runtime_wkt_regions) {
             spatial_opt->runtime_wkt_regions = spatial_opts.runtime_wkt_regions;
         }
+        if (spatial_opts.__isset.hybrid_strategy) {
+            spatial_opt->hybrid_strategy = spatial_opts.hybrid_strategy;
+        }
+        if (spatial_opts.__isset.estimated_selectivity) {
+            spatial_opt->estimated_selectivity = spatial_opts.estimated_selectivity;
+        }
         _params.spatial_search_option = spatial_opt;
         _params.use_spatial_index = true;
     }

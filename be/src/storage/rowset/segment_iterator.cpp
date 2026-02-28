@@ -923,18 +923,32 @@ Status SegmentIterator::_init() {
     if (apply_del_vec_after_all_index_filter) {
         RETURN_IF_ERROR(_apply_del_vector());
     }
-    if (config::spatial_index_before_vector) {
-        // Spatial-first: narrows _scan_range to geographic region, then vector
-        // searches within that region via DelIdFilter. Better top-K results when
-        // spatial selectivity is high (typical for hybrid geo+vector queries).
-        RETURN_IF_ERROR(_get_row_ranges_by_spatial_index());
-        RETURN_IF_ERROR(_get_row_ranges_by_vector_index());
-    } else {
-        // Vector-first: original ordering. Vector returns top-K globally, then
-        // spatial post-filters. May return fewer than K rows if most top-K fall
-        // outside the spatial region.
-        RETURN_IF_ERROR(_get_row_ranges_by_vector_index());
-        RETURN_IF_ERROR(_get_row_ranges_by_spatial_index());
+    {
+        // Determine hybrid execution strategy: per-query (from FE optimizer) or global config fallback
+        int strategy = (_opts.spatial_search_option) ? _opts.spatial_search_option->hybrid_strategy : 0;
+        if (strategy == 0) {
+            // AUTO: fall back to global config for backward compatibility
+            strategy = config::spatial_index_before_vector ? 2 : 1;
+        }
+
+        switch (strategy) {
+        case 1: // VECTOR_FIRST
+            RETURN_IF_ERROR(_get_row_ranges_by_vector_index());
+            RETURN_IF_ERROR(_get_row_ranges_by_spatial_index());
+            break;
+        case 2: // SPATIAL_FIRST_ANN
+            RETURN_IF_ERROR(_get_row_ranges_by_spatial_index());
+            RETURN_IF_ERROR(_get_row_ranges_by_vector_index());
+            break;
+        case 3: // SPATIAL_FIRST_BRUTE_FORCE
+            RETURN_IF_ERROR(_get_row_ranges_by_spatial_index());
+            // Skip vector ANN index — brute-force rerank via residual predicate + TopN
+            break;
+        default:
+            RETURN_IF_ERROR(_get_row_ranges_by_vector_index());
+            RETURN_IF_ERROR(_get_row_ranges_by_spatial_index());
+            break;
+        }
     }
 
     // Enable late materialization when spatial index filtering is highly selective.

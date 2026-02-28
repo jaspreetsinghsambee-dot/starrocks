@@ -3114,6 +3114,30 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static boolean enable_spatial_index = false;
 
+    /**
+     * When true, the FE optimizer selects a per-query hybrid execution strategy
+     * (VECTOR_FIRST, SPATIAL_FIRST_ANN, or SPATIAL_FIRST_BRUTE_FORCE) based on
+     * estimated spatial selectivity. When false (default), strategy is AUTO and
+     * the BE falls back to the global spatial_index_before_vector config.
+     */
+    @ConfField(mutable = true)
+    public static boolean enable_spatial_cost_optimizer = false;
+
+    /**
+     * Selectivity threshold above which VECTOR_FIRST strategy is chosen.
+     * When spatial selectivity exceeds this value, the spatial predicate barely
+     * helps and vector index should run first. Range: 0.0 to 1.0.
+     */
+    @ConfField(mutable = true)
+    public static double spatial_vector_first_selectivity_threshold = 0.5;
+
+    /**
+     * When estimated rows after spatial filtering is below this threshold,
+     * SPATIAL_FIRST_BRUTE_FORCE strategy is chosen (skip vector ANN index).
+     */
+    @ConfField(mutable = true)
+    public static long spatial_brute_force_row_threshold = 10000;
+
     @ConfField(mutable = true)
     public static boolean enable_experimental_mv = true;
 
